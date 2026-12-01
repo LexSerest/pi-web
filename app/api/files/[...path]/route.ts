@@ -27,8 +27,20 @@ import {
   parseUploadConflictStrategy,
   replaceUploadFile,
   validateUploadFileNames,
+  type UploadConflictStrategy,
 } from "@/lib/file-upload";
 import { parseFormDataWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
+import {
+  MAX_ASSEMBLED_UPLOAD_BYTES,
+  UPLOAD_PART_MAX_BYTES,
+  discardUpload,
+  finalizeUpload,
+  isUploadId,
+  parseUploadOffset,
+  parseUploadSize,
+  removeStaleUploadParts,
+  writeUploadPart,
+} from "@/lib/upload-parts";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
 import { hasParentDirectorySegment } from "@/lib/path-security";
 import { readTextPreviewChunk } from "@/lib/text-preview";
@@ -169,6 +181,138 @@ function parseUploadFileNames(value: unknown): string[] | null {
   return value;
 }
 
+/**
+ * The three requests of a part upload, used by a file too big for one request:
+ * `upload-part` writes 8MB parts into a staging file, `upload-finalize` turns it
+ * into the destination file, `upload-abort` drops it. Bounded per request, so
+ * the proxy's body buffer and this route's memory never see the whole file.
+ */
+async function uploadPartRequest(
+  request: NextRequest,
+  directory: string,
+  strategy: UploadConflictStrategy | null,
+): Promise<NextResponse> {
+  const params = request.nextUrl.searchParams;
+  const uploadId = params.get("uploadId");
+  if (!isUploadId(uploadId)) {
+    return NextResponse.json({ error: "Invalid upload id" }, { status: 400 });
+  }
+  const name = params.get("name") ?? "";
+  const validationError = validateUploadFileNames([name]);
+  if (validationError) {
+    return NextResponse.json({ error: validationError }, { status: 400 });
+  }
+  const offset = parseUploadOffset(params.get("offset"));
+  if (offset === null) {
+    return NextResponse.json({ error: "Invalid upload offset" }, { status: 400 });
+  }
+  if (!strategy) {
+    return NextResponse.json({ error: "Invalid conflict strategy" }, { status: 400 });
+  }
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > UPLOAD_PART_MAX_BYTES) {
+    return NextResponse.json({ error: "Each upload part must be 16MB or smaller" }, { status: 413 });
+  }
+
+  const bytes = Buffer.from(await request.arrayBuffer());
+  if (bytes.byteLength === 0) {
+    return NextResponse.json({ error: "Empty upload part" }, { status: 400 });
+  }
+  if (bytes.byteLength > UPLOAD_PART_MAX_BYTES) {
+    return NextResponse.json({ error: "Each upload part must be 16MB or smaller" }, { status: 413 });
+  }
+  if (offset + bytes.byteLength > MAX_ASSEMBLED_UPLOAD_BYTES) {
+    discardUpload(directory, uploadId);
+    return NextResponse.json({ error: "Files larger than 2GB cannot be uploaded" }, { status: 413 });
+  }
+
+  // The first part answers a conflict the strategy already settles, so a chat
+  // drop of a file that is already there never transfers the whole file.
+  if (offset === 0) {
+    removeStaleUploadParts(directory);
+    if (strategy !== "overwrite") {
+      const inspection = inspectUploadTargets(directory, [name]);
+      if (inspection.nonReplaceable.length > 0) {
+        return NextResponse.json({
+          error: "Cannot replace a directory or symbolic link",
+          conflicts: inspection.conflicts,
+          nonReplaceable: inspection.nonReplaceable,
+        }, { status: 409 });
+      }
+      if (inspection.conflicts.length > 0) {
+        if (strategy === "skip") {
+          return NextResponse.json({ uploaded: [], skipped: [name], errors: [] });
+        }
+        return NextResponse.json({
+          error: "One or more files already exist",
+          conflicts: inspection.conflicts,
+          nonReplaceable: [],
+        }, { status: 409 });
+      }
+    }
+  }
+
+  try {
+    writeUploadPart(directory, uploadId, offset, bytes);
+  } catch (error) {
+    discardUpload(directory, uploadId);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : String(error) },
+      { status: 409 },
+    );
+  }
+  return NextResponse.json({ received: bytes.byteLength, offset });
+}
+
+function finalizeUploadRequest(
+  request: NextRequest,
+  directory: string,
+  strategy: UploadConflictStrategy | null,
+): NextResponse {
+  const params = request.nextUrl.searchParams;
+  const uploadId = params.get("uploadId");
+  if (!isUploadId(uploadId)) {
+    return NextResponse.json({ error: "Invalid upload id" }, { status: 400 });
+  }
+  const name = params.get("name") ?? "";
+  const validationError = validateUploadFileNames([name]);
+  if (validationError) {
+    return NextResponse.json({ error: validationError }, { status: 400 });
+  }
+  const size = parseUploadSize(params.get("size"));
+  if (size === null) {
+    return NextResponse.json({ error: "Invalid upload size" }, { status: 400 });
+  }
+  if (!strategy) {
+    return NextResponse.json({ error: "Invalid conflict strategy" }, { status: 400 });
+  }
+
+  const outcome = finalizeUpload(directory, uploadId, name, size, strategy);
+  if (outcome.kind === "uploaded") {
+    return NextResponse.json({ uploaded: [name], skipped: [], errors: [] });
+  }
+  if (outcome.kind === "skipped") {
+    return NextResponse.json({ uploaded: [], skipped: [name], errors: [] });
+  }
+  if (outcome.kind === "conflict") {
+    return NextResponse.json({
+      error: "One or more files already exist",
+      conflicts: outcome.conflicts,
+      nonReplaceable: outcome.nonReplaceable,
+    }, { status: 409 });
+  }
+  return NextResponse.json({ uploaded: [], skipped: [], errors: [{ name, error: outcome.error }] }, { status: 207 });
+}
+
+function abortUploadRequest(request: NextRequest, directory: string): NextResponse {
+  const uploadId = request.nextUrl.searchParams.get("uploadId");
+  if (!isUploadId(uploadId)) {
+    return NextResponse.json({ error: "Invalid upload id" }, { status: 400 });
+  }
+  discardUpload(directory, uploadId);
+  return NextResponse.json({ aborted: true });
+}
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ path: string[] }> }
@@ -185,6 +329,11 @@ export async function POST(
     const uploadDirectory = await getUploadDirectory(segments);
     if ("response" in uploadDirectory) return uploadDirectory.response;
     const { directory } = uploadDirectory;
+
+    const strategy = parseUploadConflictStrategy(request.nextUrl.searchParams.get("conflict"));
+    if (type === "upload-part") return uploadPartRequest(request, directory, strategy);
+    if (type === "upload-finalize") return finalizeUploadRequest(request, directory, strategy);
+    if (type === "upload-abort") return abortUploadRequest(request, directory);
 
     if (type === "upload-check") {
       const body = await request.json().catch(() => null) as { fileNames?: unknown } | null;
@@ -203,7 +352,6 @@ export async function POST(
       return NextResponse.json({ error: "Invalid upload request type" }, { status: 400 });
     }
 
-    const strategy = parseUploadConflictStrategy(request.nextUrl.searchParams.get("conflict"));
     if (!strategy) {
       return NextResponse.json({ error: "Invalid conflict strategy" }, { status: 400 });
     }

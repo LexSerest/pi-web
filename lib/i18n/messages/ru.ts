@@ -900,6 +900,8 @@ export const ruLocale: LocalePlugin = {
     "chat.dropAlreadyExists": "Уже есть в {directory} и не заменены; упоминание указывает на существующий файл: {names}",
     "chat.dropFoldersUnsupported": "Папки нельзя перетаскивать сюда; перетащите файлы внутри: {names}",
     "chat.dropFailed": "Не удалось загрузить: {message}",
+    "chat.uploading": "Загрузка {names} — {progress}%",
+    "chat.cancelUpload": "Отмена",
     "chat.sendUnconfirmed": "Не удалось подтвердить отправку сообщения. Его текст снова в поле ввода: проверьте беседу, прежде чем отправлять снова.",
     "chat.sendNotReceived": "Сообщение не дошло до сервера. Его текст снова в поле ввода.",
     "chat.tokensSaved": "Сэкономлено: {saved}",

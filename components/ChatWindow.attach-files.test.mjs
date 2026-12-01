@@ -30,10 +30,16 @@ const log = new File(["x"], "server.log", { type: "" });
 
 /** Picks files with the composer's attach button, through ChatWindow's real drop path. */
 async function attach(files, { cwd = "/project", uploadsDir = null, response } = {}) {
-  const calls = { images: [], uploads: [], mentions: [], notices: [], refreshed: 0 };
+  const calls = { images: [], uploads: [], mentions: [], notices: [], refreshed: 0, progress: [], aborted: null };
   const scope = {
     session: null,
     newSessionCwd: cwd,
+    AbortController,
+    // The bar above the composer: the callback reports its percent through it.
+    uploadAbortRef: { current: null },
+    setUploadState: (state) => {
+      if (state) calls.progress.push(state.percent);
+    },
     chatInputRef: {
       current: {
         addImages: (images) => calls.images.push(...images),
@@ -46,8 +52,11 @@ async function attach(files, { cwd = "/project", uploadsDir = null, response } =
     loadUploadsDir: async () => uploadsDir,
     splitDroppedItems,
     dropMentionText,
-    uploadFiles: async (target, uploads, strategy) => {
+    uploadFiles: async (target, uploads, strategy, onProgress, signal) => {
       calls.uploads.push([target, uploads.map((file) => file.name), strategy]);
+      calls.aborted = signal instanceof AbortSignal;
+      onProgress?.(50);
+      onProgress?.(100);
       return response;
     },
   };
@@ -71,6 +80,9 @@ test("the attach button sends picked files down the chat drop path (#1101)", asy
     ["warning", 'chat.dropAlreadyExists {"names":"server.log","directory":"/project"}'],
   ]);
   assert.equal(mixed.refreshed, 1);
+  // The bar follows the upload instead of jumping from nothing to a notice.
+  assert.deepEqual(mixed.progress, [0, 50, 100]);
+  assert.equal(mixed.aborted, true);
 
   const imagesOnly = await attach([photo]);
   assert.deepEqual(imagesOnly.images, [photo]);

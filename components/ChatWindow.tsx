@@ -338,6 +338,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const [quoteInputOpen, setQuoteInputOpen] = useState(false);
   const [quoteSubmitting, setQuoteSubmitting] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
+  /** A drop's upload in flight: the names being sent and how far it got. */
+  const [uploadState, setUploadState] = useState<{ label: string; percent: number } | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const quotePopoverRef = useRef<HTMLDivElement | null>(null);
   const quoteChatInputRef = useRef<ChatInputHandle | null>(null);
   const closeQuotedSelection = useCallback(() => {
@@ -766,6 +769,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   // PI_WEB_UPLOADS_DIR sends them to the operator's folder instead of the
   // working directory, so the mentions carry absolute paths; the composer's
   // attach button takes the same path, for phones that cannot drop files.
+  // A large file arrives in parts (see `uploadFiles`), so the bar above the
+  // composer follows it byte by byte instead of jumping at the end.
   const uploadDroppedFiles = useCallback(async (files: File[]) => {
     const uploadsDir = await loadUploadsDir();
     const cwd = session?.cwd ?? newSessionCwd;
@@ -774,8 +779,25 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       addNotice({ type: "warning", message: t("chat.dropNeedsCwd") });
       return;
     }
+    const label = files.map((file) => file.name).join(", ");
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    let latestPercent = 0;
+    setUploadState({ label, percent: 0 });
     try {
-      const { status, data } = await uploadFiles(directory, files, "skip");
+      const { status, data } = await uploadFiles(
+        directory,
+        files,
+        "skip",
+        (percent) => {
+          // XHR reports a burst of progress events per part; only a new
+          // percentage is worth a render.
+          if (percent === latestPercent) return;
+          latestPercent = percent;
+          setUploadState({ label, percent });
+        },
+        controller.signal,
+      );
       if (status !== 200 && status !== 207) throw new Error(data.error ?? `HTTP ${status}`);
       const uploaded = data.uploaded ?? [];
       const skipped = data.skipped ?? [];
@@ -792,7 +814,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         addNotice({ type: "error", message: t("chat.dropFailed", { message: `${failure.name}: ${failure.error}` }) });
       }
     } catch (uploadError) {
-      addNotice({ type: "error", message: t("chat.dropFailed", { message: uploadError instanceof Error ? uploadError.message : String(uploadError) }) });
+      // A cancelled upload says so by the bar going away, not by an error.
+      if (!controller.signal.aborted) {
+        addNotice({ type: "error", message: t("chat.dropFailed", { message: uploadError instanceof Error ? uploadError.message : String(uploadError) }) });
+      }
+    } finally {
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+      setUploadState(null);
     }
   }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
 
@@ -1537,6 +1565,50 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 </div>
               </div>
               {newSessionContextBar}
+            </div>
+          </div>
+        )}
+        {uploadState && (
+          <div
+            role="status"
+            aria-label={t("chat.uploading", { names: uploadState.label, progress: uploadState.percent })}
+            style={{ padding: "0 16px 6px", paddingRight: isMobile ? 16 : 52 }}
+          >
+            <div
+              style={{
+                maxWidth: "var(--chat-content-max-width, 820px)",
+                margin: "0 auto",
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                fontSize: 12,
+                color: "var(--text-muted)",
+              }}
+            >
+              <span
+                style={{ minWidth: 0, flex: "0 1 auto", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              >
+                {t("chat.uploading", { names: uploadState.label, progress: uploadState.percent })}
+              </span>
+              <div
+                className="upload-progress-track"
+                style={{ flex: "1 1 60px", height: 4, minWidth: 60, borderRadius: 2, background: "var(--bg-hover)", overflow: "hidden" }}
+              >
+                <div
+                  className="upload-progress-fill"
+                  style={{ width: `${uploadState.percent}%`, height: "100%", background: "var(--accent)", transition: "width 150ms ease" }}
+                />
+              </div>
+              <button
+                type="button"
+                className="file-viewer-icon-button"
+                title={t("chat.cancelUpload")}
+                aria-label={t("chat.cancelUpload")}
+                onClick={() => uploadAbortRef.current?.abort()}
+                style={{ width: "auto", height: 22, flex: "0 0 auto", gap: 0, padding: "0 8px", border: "none", fontSize: 11, fontWeight: 500 }}
+              >
+                {t("chat.cancelUpload")}
+              </button>
             </div>
           </div>
         )}
